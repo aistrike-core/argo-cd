@@ -30,6 +30,7 @@ import (
 	"github.com/argoproj/argo-cd/v3/common"
 	"github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
 	argosettings "github.com/argoproj/argo-cd/v3/util/settings"
+	"github.com/argoproj/argo-cd/v3/util/webhook"
 )
 
 type generatorMock struct {
@@ -342,6 +343,29 @@ func mockGenerators() map[string]generators.Generator {
 		"Matrix":      generators.NewMatrixGenerator(nestedGenerators),
 		"Merge":       generators.NewMergeGenerator(nestedGenerators),
 	}
+}
+
+func TestShouldRefreshMatrixGeneratorDoesNotCheckRawSecondChildAfterParams(t *testing.T) {
+	t.Parallel()
+
+	appSet := &v1alpha1.ApplicationSet{Spec: v1alpha1.ApplicationSetSpec{
+		GoTemplate:        true,
+		GoTemplateOptions: []string{"missingkey=error"},
+		Generators: []v1alpha1.ApplicationSetGenerator{{Matrix: &v1alpha1.MatrixGenerator{
+			Generators: []v1alpha1.ApplicationSetNestedGenerator{
+				{List: &v1alpha1.ListGenerator{Elements: []apiextensionsv1.JSON{{Raw: []byte(`{"repo":"other/repo"}`)}}}},
+				{Git: &v1alpha1.GitGenerator{RepoURL: "https://github.com/{{ .repo }}", Revision: "main"}},
+			},
+		}}},
+	}}
+
+	repoRegexp, err := webhook.GetWebURLRegex("https://github.com/example/repo")
+	require.NoError(t, err)
+	h := &WebhookHandler{generators: mockGenerators()}
+	assert.False(t, h.shouldRefreshMatrixGenerator(appSet.Spec.Generators[0].Matrix, appSet, &gitGeneratorInfo{
+		RepoRegexp: repoRegexp,
+		Revision:   "main",
+	}, nil, nil))
 }
 
 func TestGenRevisionHasChanged(t *testing.T) {
