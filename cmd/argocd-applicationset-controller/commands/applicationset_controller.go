@@ -56,40 +56,41 @@ var gitSubmoduleEnabled = env.ParseBoolFromEnv(common.EnvGitSubmoduleEnabled, tr
 
 func NewCommand() *cobra.Command {
 	var (
-		clientConfig                 clientcmd.ClientConfig
-		metricsAddr                  string
-		probeBindAddr                string
-		webhookAddr                  string
-		enableLeaderElection         bool
-		applicationSetNamespaces     []string
-		argocdRepoServer             string
-		policy                       string
-		enablePolicyOverride         bool
-		debugLog                     bool
-		dryRun                       bool
-		enableProgressiveSyncs       bool
-		refreshGracePeriodSeconds    int
-		enableNewGitFileGlobbing     bool
-		repoServerPlaintext          bool
-		repoServerStrictTLS          bool
-		repoServerTimeoutSeconds     int
-		maxConcurrentReconciliations int
-		scmRootCAPath                string
-		allowedScmProviders          []string
-		globalPreservedAnnotations   []string
-		globalPreservedLabels        []string
-		enableGitHubAPIMetrics       bool
-		metricsAplicationsetLabels   []string
-		enableScmProviders           bool
-		webhookParallelism           int
-		tokenRefStrictMode           bool
-		maxResourcesStatusCount      int
-		cacheSyncPeriod              time.Duration
-		concurrentApplicationUpdates int
-		repoServerClientTLSConfigSrc func() (tls.Configuration, error)
-		scmProxyURL                  string
-		scmNoProxy                   string
-		workqueueRateLimit           ratelimiter.AppControllerRateLimiterConfig
+		clientConfig                       clientcmd.ClientConfig
+		metricsAddr                        string
+		probeBindAddr                      string
+		webhookAddr                        string
+		enableLeaderElection               bool
+		applicationSetNamespaces           []string
+		argocdRepoServer                   string
+		policy                             string
+		enablePolicyOverride               bool
+		debugLog                           bool
+		dryRun                             bool
+		enableProgressiveSyncs             bool
+		refreshGracePeriodSeconds          int
+		enableNewGitFileGlobbing           bool
+		enableSCMProviderFilterORSemantics bool
+		repoServerPlaintext                bool
+		repoServerStrictTLS                bool
+		repoServerTimeoutSeconds           int
+		maxConcurrentReconciliations       int
+		scmRootCAPath                      string
+		allowedScmProviders                []string
+		globalPreservedAnnotations         []string
+		globalPreservedLabels              []string
+		enableGitHubAPIMetrics             bool
+		metricsAplicationsetLabels         []string
+		enableScmProviders                 bool
+		webhookParallelism                 int
+		tokenRefStrictMode                 bool
+		maxResourcesStatusCount            int
+		cacheSyncPeriod                    time.Duration
+		concurrentApplicationUpdates       int
+		repoServerClientTLSConfigSrc       func() (tls.Configuration, error)
+		scmProxyURL                        string
+		scmNoProxy                         string
+		workqueueRateLimit                 ratelimiter.AppControllerRateLimiterConfig
 	)
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
@@ -220,6 +221,7 @@ func NewCommand() *cobra.Command {
 				github_app.NewAuthCredentials(argoCDDB.(db.RepoCredsDB)),
 				tokenRefStrictMode, generators.WithProxyURL(scmProxyURL),
 				generators.WithNoProxyList(scmNoProxy),
+				generators.WithSCMProviderFilterORSemantics(enableSCMProviderFilterORSemantics),
 			)
 
 			tlsConfig, err := repoServerClientTLSConfigSrc()
@@ -258,13 +260,16 @@ func NewCommand() *cobra.Command {
 					return utils.IsNamespaceAllowed(applicationSetNamespaces, appset.Namespace)
 				},
 			)
+			// FIXME: record.EventRecorder -> events.EventRecorder
+			// nolint:staticcheck
+			recorder := mgr.GetEventRecorderFor("applicationset-controller")
+			// A merge whose override generator returns duplicate merge keys skips them and says so on the ApplicationSet.
+			generators.SetDuplicateMergeKeyRecorder(recorder)
 			appsetReconciler := &controllers.ApplicationSetReconciler{
-				Generators: topLevelGenerators,
-				Client:     cacheSyncClient,
-				Scheme:     mgr.GetScheme(),
-				// FIXME: record.EventRecorder -> events.EventRecorder
-				// nolint:staticcheck
-				Recorder:                     mgr.GetEventRecorderFor("applicationset-controller"),
+				Generators:                   topLevelGenerators,
+				Client:                       cacheSyncClient,
+				Scheme:                       mgr.GetScheme(),
+				Recorder:                     recorder,
 				Renderer:                     &utils.Render{},
 				Policy:                       policyObj,
 				EnablePolicyOverride:         enablePolicyOverride,
@@ -327,6 +332,7 @@ func NewCommand() *cobra.Command {
 	command.Flags().BoolVar(&enableProgressiveSyncs, "enable-progressive-syncs", env.ParseBoolFromEnv("ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_PROGRESSIVE_SYNCS", false), "Enable use of the experimental progressive syncs feature.")
 	command.Flags().IntVar(&refreshGracePeriodSeconds, "refresh-grace-period-seconds", env.ParseNumFromEnv("ARGOCD_APPLICATIONSET_CONTROLLER_REFRESH_GRACE_PERIOD_SECONDS", 30, 0, math.MaxInt64), "The minimum grace period before a progressive sync may start refreshing outdated applications")
 	command.Flags().BoolVar(&enableNewGitFileGlobbing, "enable-new-git-file-globbing", env.ParseBoolFromEnv("ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_NEW_GIT_FILE_GLOBBING", false), "Enable new globbing in Git files generator.")
+	command.Flags().BoolVar(&enableSCMProviderFilterORSemantics, "enable-scm-provider-filter-or-semantics", env.ParseBoolFromEnv("ARGOCD_APPLICATIONSET_CONTROLLER_ENABLE_SCM_PROVIDER_FILTER_OR_SEMANTICS", false), "Enable corrected filter evaluation in the SCM Provider generator. Multiple filters are OR'd as documented, instead of repo-level and branch-level filters being AND'd together. Enabling this may change which Applications an existing ApplicationSet generates.")
 	command.Flags().BoolVar(&repoServerPlaintext, "repo-server-plaintext", env.ParseBoolFromEnv("ARGOCD_APPLICATIONSET_CONTROLLER_REPO_SERVER_PLAINTEXT", false), "Disable TLS on connections to repo server")
 	command.Flags().BoolVar(&repoServerStrictTLS, "repo-server-strict-tls", env.ParseBoolFromEnv("ARGOCD_APPLICATIONSET_CONTROLLER_REPO_SERVER_STRICT_TLS", false), "Whether to use strict validation of the TLS cert presented by the repo server")
 	errors.CheckError(command.Flags().MarkDeprecated("repo-server-strict-tls", "use --repo-server-ca-cert-path instead"))

@@ -33,6 +33,7 @@ argocd-applicationset-controller [flags]
       --enable-new-git-file-globbing              Enable new globbing in Git files generator.
       --enable-policy-override                    For security reason if 'policy' is set, it is not possible to override it at applicationSet level. 'allow-policy-override' allows user to define their own policy (default true)
       --enable-progressive-syncs                  Enable use of the experimental progressive syncs feature.
+      --enable-scm-provider-filter-or-semantics   Enable corrected filter evaluation in the SCM Provider generator. Multiple filters are OR'd as documented, instead of repo-level and branch-level filters being AND'd together. Enabling this may change which Applications an existing ApplicationSet generates.
       --enable-scm-providers                      Enable retrieving information from SCM providers, used by the SCM and PR generators (Default: true) (default true)
   -h, --help                                      help for argocd-applicationset-controller
       --insecure-skip-tls-verify                  If true, the server's certificate will not be checked for validity. This will make your HTTPS connections insecure

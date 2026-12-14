@@ -258,12 +258,13 @@ type ArgoCDServerOpts struct {
 }
 
 type ApplicationSetOpts struct {
-	GitSubmoduleEnabled      bool
-	EnableNewGitFileGlobbing bool
-	ScmRootCAPath            string
-	AllowedScmProviders      []string
-	EnableScmProviders       bool
-	EnableGitHubAPIMetrics   bool
+	GitSubmoduleEnabled                bool
+	EnableNewGitFileGlobbing           bool
+	EnableSCMProviderFilterORSemantics bool
+	ScmRootCAPath                      string
+	AllowedScmProviders                []string
+	EnableScmProviders                 bool
+	EnableGitHubAPIMetrics             bool
 }
 
 // GracefulRestartSignal implements a signal to be used for a graceful restart trigger.
@@ -1099,6 +1100,7 @@ func newArgoCDServiceSet(a *ArgoCDServer) *ArgoCDServiceSet {
 		a.ApplicationNamespaces,
 		a.GitSubmoduleEnabled,
 		a.EnableNewGitFileGlobbing,
+		a.EnableSCMProviderFilterORSemantics,
 		a.ScmRootCAPath,
 		a.AllowedScmProviders,
 		a.EnableScmProviders,

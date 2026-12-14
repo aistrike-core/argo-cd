@@ -5,9 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sort"
+	"strings"
 	"time"
 
 	"dario.cat/mergo"
+	log "github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	argoprojiov1alpha1 "github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
@@ -19,7 +24,19 @@ var (
 	ErrLessThanTwoGeneratorsInMerge = errors.New("found less than two generators, Merge requires two or more")
 	ErrNoMergeKeys                  = errors.New("no merge keys were specified, Merge requires at least one")
 	ErrNonUniqueParamSets           = errors.New("the parameters from a generator were not unique by the given mergeKeys, Merge requires all param sets to be unique")
+	ErrNoCommonMergeKeys            = errors.New("no merge key was common amongst param sets produced by all generators")
 )
+
+const (
+	LeftJoinUniq  argoprojiov1alpha1.MergeMode = "left-join-uniq"
+	LeftJoin      argoprojiov1alpha1.MergeMode = "left-join"
+	InnerJoinUniq argoprojiov1alpha1.MergeMode = "inner-join-uniq"
+	InnerJoin     argoprojiov1alpha1.MergeMode = "inner-join"
+	FullJoinUniq  argoprojiov1alpha1.MergeMode = "full-join-uniq"
+	FullJoin      argoprojiov1alpha1.MergeMode = "full-join"
+)
+
+const UniqJoinSuffix = "-uniq"
 
 type MergeGenerator struct {
 	// The inner generators supported by the merge generator (cluster, git, list...)
@@ -59,51 +76,184 @@ func (m *MergeGenerator) GenerateParams(appSetGenerator *argoprojiov1alpha1.Appl
 		return nil, ErrLessThanTwoGeneratorsInMerge
 	}
 
+	joinType, err := getJoinType(appSetGenerator.Merge.Mode)
+	if err != nil {
+		return nil, err
+	}
+
 	paramSetsFromGenerators, err := m.getParamSetsForAllGenerators(appSetGenerator.Merge.Generators, appSet, client)
 	if err != nil {
 		return nil, fmt.Errorf("error getting param sets from generators: %w", err)
 	}
 
-	baseParamSetsByMergeKey, err := getParamSetsByMergeKey(appSetGenerator.Merge.MergeKeys, paramSetsFromGenerators[0])
+	isUniqueJoin := strings.HasSuffix(string(joinType), UniqJoinSuffix)
+	baseParamSetsByMergeKey, err := getParamSetsByMergeKey(appSetGenerator.Merge.MergeKeys, paramSetsFromGenerators[0], !isUniqueJoin)
 	if err != nil {
 		return nil, fmt.Errorf("error getting param sets by merge key: %w", err)
 	}
 
 	for _, paramSets := range paramSetsFromGenerators[1:] {
-		paramSetsByMergeKey, err := getParamSetsByMergeKey(appSetGenerator.Merge.MergeKeys, paramSets)
+		paramSetsByMergeKey, err := getParamSetsByMergeKey(appSetGenerator.Merge.MergeKeys, paramSets, true)
 		if err != nil {
 			return nil, fmt.Errorf("error getting param sets by merge key: %w", err)
 		}
+		skipDuplicateOverrides(paramSetsByMergeKey, appSet)
 
-		for mergeKeyValue, baseParamSet := range baseParamSetsByMergeKey {
-			if overrideParamSet, exists := paramSetsByMergeKey[mergeKeyValue]; exists {
-				if appSet.Spec.GoTemplate {
-					if err := mergo.Merge(&baseParamSet, overrideParamSet, mergo.WithOverride); err != nil {
-						return nil, fmt.Errorf("error merging base param set with override param set: %w", err)
-					}
-					baseParamSetsByMergeKey[mergeKeyValue] = baseParamSet
-				} else {
-					maps.Copy(baseParamSet, overrideParamSet)
-					baseParamSetsByMergeKey[mergeKeyValue] = baseParamSet
-				}
-			}
+		baseParamSetsByMergeKey, err = combineParamSetsByJoinType(
+			joinType,
+			baseParamSetsByMergeKey,
+			paramSetsByMergeKey,
+			appSet)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	mergedParamSets := make([]map[string]any, len(baseParamSetsByMergeKey))
-	i := 0
-	for _, mergedParamSet := range baseParamSetsByMergeKey {
-		mergedParamSets[i] = mergedParamSet
-		i++
+	var mergedParamSets []map[string]any
+	for _, mergedParamSetList := range baseParamSetsByMergeKey {
+		mergedParamSets = append(mergedParamSets, mergedParamSetList...)
 	}
 
 	return mergedParamSets, nil
 }
 
+// duplicateMergeKeyRecorder receives a Warning event on the ApplicationSet when an override generator returns more
+// than one parameter set for a merge key. The ApplicationSet controller sets it; without it (the API server's
+// preview), the duplicates are only logged.
+var duplicateMergeKeyRecorder record.EventRecorder
+
+// SetDuplicateMergeKeyRecorder sets the recorder for duplicate merge key events. Call it before generating.
+func SetDuplicateMergeKeyRecorder(recorder record.EventRecorder) {
+	duplicateMergeKeyRecorder = recorder
+}
+
+// skipDuplicateOverrides removes every merge key for which an override generator returned more than one parameter
+// set, so that the base parameter sets for that key keep their own parameters, and the rest of the merge goes on.
+// Before, one such key failed the whole ApplicationSet, so no Application in it changed: for example, two pull requests
+// with the same label in one repository, merged by repository. A Warning event names each key and its duplicates.
+func skipDuplicateOverrides(paramSetsByMergeKey map[string][]map[string]any, appSet *argoprojiov1alpha1.ApplicationSet) {
+	var duplicates []string
+	for mergeKeyValue, paramSets := range paramSetsByMergeKey {
+		if len(paramSets) < 2 {
+			continue
+		}
+		sets := make([]string, 0, len(paramSets))
+		for _, paramSet := range paramSets {
+			setJSON, err := json.Marshal(paramSet)
+			if err != nil {
+				setJSON = []byte(fmt.Sprintf("%v", paramSet))
+			}
+			sets = append(sets, truncate(string(setJSON), 200))
+		}
+		duplicates = append(duplicates, fmt.Sprintf("%s: %s", mergeKeyValue, strings.Join(sets, ", ")))
+		delete(paramSetsByMergeKey, mergeKeyValue)
+	}
+	if len(duplicates) == 0 {
+		return
+	}
+	sort.Strings(duplicates)
+	message := fmt.Sprintf("an override generator returned more than one parameter set for %d merge key(s); their overrides were skipped: %s",
+		len(duplicates), strings.Join(duplicates, "; "))
+	log.WithField("applicationset", appSet.Name).Warn(message)
+	if duplicateMergeKeyRecorder != nil {
+		duplicateMergeKeyRecorder.Event(appSet, corev1.EventTypeWarning, "DuplicateMergeKey", truncate(message, 1000))
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+func combineParamSetsByJoinType(mergeMode argoprojiov1alpha1.MergeMode,
+	baseParamSetsByMergeKey map[string][]map[string]any,
+	paramSetsByMergeKey map[string][]map[string]any,
+	appSet *argoprojiov1alpha1.ApplicationSet,
+) (map[string][]map[string]any, error) {
+	var err error
+
+	switch mergeMode {
+	case LeftJoin, LeftJoinUniq:
+		for mergeKeyValue, baseParamSetList := range baseParamSetsByMergeKey {
+			if overrideParamSet, exists := paramSetsByMergeKey[mergeKeyValue]; exists {
+				for i, baseParamSet := range baseParamSetList {
+					baseParamSetsByMergeKey, err = overrideParamSets(i, baseParamSet, overrideParamSet[0], mergeKeyValue, baseParamSetsByMergeKey, appSet)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+
+	case InnerJoin, InnerJoinUniq:
+		for mergeKeyValue, baseParamSetList := range baseParamSetsByMergeKey {
+			if overrideParamSet, exists := paramSetsByMergeKey[mergeKeyValue]; exists {
+				for i, baseParamSet := range baseParamSetList {
+					baseParamSetsByMergeKey, err = overrideParamSets(i, baseParamSet, overrideParamSet[0], mergeKeyValue, baseParamSetsByMergeKey, appSet)
+					if err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				delete(baseParamSetsByMergeKey, mergeKeyValue)
+			}
+		}
+		if len(baseParamSetsByMergeKey) == 0 {
+			return nil, ErrNoCommonMergeKeys
+		}
+
+	case FullJoin, FullJoinUniq:
+		for mergeKeyValue, paramSet := range paramSetsByMergeKey {
+			if baseParamSetList, exists := baseParamSetsByMergeKey[mergeKeyValue]; exists {
+				for i, baseParamSet := range baseParamSetList {
+					baseParamSetsByMergeKey, err = overrideParamSets(i, baseParamSet, paramSet[0], mergeKeyValue, baseParamSetsByMergeKey, appSet)
+					if err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				baseParamSetsByMergeKey[mergeKeyValue] = paramSet
+			}
+		}
+	}
+	return baseParamSetsByMergeKey, nil
+}
+
+func overrideParamSets(i int, baseParamSet map[string]any, overrideParamSet map[string]any,
+	mergeKeyValue string, baseParamSetsByMergeKey map[string][]map[string]any,
+	appSet *argoprojiov1alpha1.ApplicationSet,
+) (map[string][]map[string]any, error) {
+	if appSet.Spec.GoTemplate {
+		if err := mergo.Merge(&baseParamSet, overrideParamSet, mergo.WithOverride); err != nil {
+			return nil, fmt.Errorf("error merging base param set with override param set: %w", err)
+		}
+		baseParamSetsByMergeKey[mergeKeyValue][i] = baseParamSet
+	} else {
+		maps.Copy(baseParamSet, overrideParamSet)
+		baseParamSetsByMergeKey[mergeKeyValue][i] = baseParamSet
+	}
+	return baseParamSetsByMergeKey, nil
+}
+
+func getJoinType(joinType string) (argoprojiov1alpha1.MergeMode, error) {
+	switch argoprojiov1alpha1.MergeMode(joinType) {
+	case LeftJoin, LeftJoinUniq, InnerJoin, InnerJoinUniq, FullJoin, FullJoinUniq:
+		return argoprojiov1alpha1.MergeMode(joinType), nil
+	case "":
+		// No merge mode: left-join-uniq, the merge's behaviour before modes existed, which keeps every base parameter
+		// set and requires unique merge keys.
+		return LeftJoinUniq, nil
+	default:
+		return "", fmt.Errorf("incorrect merge mode passed. %s merge mode is not supported", joinType)
+	}
+}
+
 // getParamSetsByMergeKey converts the given list of parameter sets to a map of parameter sets where the key is the
 // unique key of the parameter set as determined by the given mergeKeys. If any two parameter sets share the same merge
-// key, getParamSetsByMergeKey will throw NonUniqueParamSets.
-func getParamSetsByMergeKey(mergeKeys []string, paramSets []map[string]any) (map[string]map[string]any, error) {
+// key, getParamSetsByMergeKey will throw NonUniqueParamSets, if allowDuplicateMergeKey is false
+func getParamSetsByMergeKey(mergeKeys []string, paramSets []map[string]any, allowDuplicateMergeKey bool) (map[string][]map[string]any, error) {
 	if len(mergeKeys) < 1 {
 		return nil, ErrNoMergeKeys
 	}
@@ -113,7 +263,7 @@ func getParamSetsByMergeKey(mergeKeys []string, paramSets []map[string]any) (map
 		deDuplicatedMergeKeys[mergeKey] = false
 	}
 
-	paramSetsByMergeKey := make(map[string]map[string]any, len(paramSets))
+	paramSetsByMergeKey := make(map[string][]map[string]any, len(paramSets))
 	for _, paramSet := range paramSets {
 		paramSetKey := make(map[string]any)
 		for mergeKey := range deDuplicatedMergeKeys {
@@ -124,10 +274,12 @@ func getParamSetsByMergeKey(mergeKeys []string, paramSets []map[string]any) (map
 			return nil, fmt.Errorf("error marshalling param set key json: %w", err)
 		}
 		paramSetKeyString := string(paramSetKeyJSON)
-		if _, exists := paramSetsByMergeKey[paramSetKeyString]; exists {
-			return nil, fmt.Errorf("%w. Duplicate key was %s", ErrNonUniqueParamSets, paramSetKeyString)
+		if !allowDuplicateMergeKey {
+			if _, exists := paramSetsByMergeKey[paramSetKeyString]; exists {
+				return nil, fmt.Errorf("%w. Duplicate key was %s", ErrNonUniqueParamSets, paramSetKeyString)
+			}
 		}
-		paramSetsByMergeKey[paramSetKeyString] = paramSet
+		paramSetsByMergeKey[paramSetKeyString] = append(paramSetsByMergeKey[paramSetKeyString], paramSet)
 	}
 
 	return paramSetsByMergeKey, nil

@@ -161,6 +161,9 @@ func (a ApplicationSetIgnoreDifferences) ToApplicationIgnoreDifferences() []Reso
 type ApplicationSetResourceIgnoreDifferences struct {
 	// Name is the name of the application to ignore differences for. If not specified, the rule applies to all applications.
 	Name string `json:"name,omitempty" protobuf:"bytes,1,name=name"`
+	// LabelSelector is used to filter applications based on their labels. If not specified, the rule applies to all applications.
+	// When both Name and LabelSelector are specified, both must match for the rule to apply.
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty" protobuf:"bytes,4,name=labelSelector"`
 	// JSONPointers is a list of JSON pointers to fields to ignore differences for.
 	JSONPointers []string `json:"jsonPointers,omitempty" protobuf:"bytes,2,name=jsonPointers"`
 	// JQPathExpressions is a list of JQ path expressions to fields to ignore differences for.
@@ -345,7 +348,10 @@ type MergeGenerator struct {
 	Generators []ApplicationSetNestedGenerator `json:"generators" protobuf:"bytes,1,name=generators"`
 	MergeKeys  []string                        `json:"mergeKeys" protobuf:"bytes,2,name=mergeKeys"`
 	Template   ApplicationSetTemplate          `json:"template,omitempty" protobuf:"bytes,3,name=template"`
+	Mode       string                          `json:"mode,omitempty" protobuf:"bytes,4,opt,name=mode"`
 }
+
+type MergeMode string
 
 // NestedMergeGenerator is a MergeGenerator nested under another combination-type generator (MatrixGenerator or
 // MergeGenerator). NestedMergeGenerator does not have an override template, because template overriding has no meaning
@@ -357,6 +363,7 @@ type MergeGenerator struct {
 type NestedMergeGenerator struct {
 	Generators ApplicationSetTerminalGenerators `json:"generators" protobuf:"bytes,1,name=generators"`
 	MergeKeys  []string                         `json:"mergeKeys" protobuf:"bytes,2,name=mergeKeys"`
+	Mode       string                           `json:"mode,omitempty" protobuf:"bytes,3,opt,name=mode"`
 }
 
 // ToNestedMergeGenerator converts a JSON struct (from the K8s resource) to corresponding
@@ -382,6 +389,7 @@ func (g NestedMergeGenerator) ToMergeGenerator() *MergeGenerator {
 	return &MergeGenerator{
 		Generators: g.Generators.toApplicationSetNestedGenerators(),
 		MergeKeys:  g.MergeKeys,
+		Mode:       g.Mode,
 	}
 }
 
