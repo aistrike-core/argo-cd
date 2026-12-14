@@ -50,8 +50,6 @@ func listOfMapsToSet(maps []map[string]any) (map[string]bool, error) {
 }
 
 func TestMergeGenerate(t *testing.T) {
-	t.Parallel()
-
 	testCases := []struct {
 		name           string
 		baseGenerators []argoprojiov1alpha1.ApplicationSetNestedGenerator
@@ -212,14 +210,12 @@ func toAPIExtensionsJSON(t *testing.T, g any) *apiextensionsv1.JSON {
 }
 
 func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
-	t.Parallel()
-
 	testCases := []struct {
 		name        string
 		mergeKeys   []string
 		paramSets   []map[string]any
 		expectedErr error
-		expected    map[string]map[string]any
+		expected    map[string][]map[string]any
 	}{
 		{
 			name:        "no merge keys",
@@ -229,24 +225,24 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 		{
 			name:      "no paramSets",
 			mergeKeys: []string{"key"},
-			expected:  make(map[string]map[string]any),
+			expected:  make(map[string][]map[string]any),
 		},
 		{
 			name:      "simple key, unique paramSets",
 			mergeKeys: []string{"key"},
 			paramSets: []map[string]any{{"key": "a"}, {"key": "b"}},
-			expected: map[string]map[string]any{
-				`{"key":"a"}`: {"key": "a"},
-				`{"key":"b"}`: {"key": "b"},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a"}},
+				`{"key":"b"}`: {{"key": "b"}},
 			},
 		},
 		{
 			name:      "simple key object, unique paramSets",
 			mergeKeys: []string{"key"},
 			paramSets: []map[string]any{{"key": map[string]any{"hello": "world"}}, {"key": "b"}},
-			expected: map[string]map[string]any{
-				`{"key":{"hello":"world"}}`: {"key": map[string]any{"hello": "world"}},
-				`{"key":"b"}`:               {"key": "b"},
+			expected: map[string][]map[string]any{
+				`{"key":{"hello":"world"}}`: {{"key": map[string]any{"hello": "world"}}},
+				`{"key":"b"}`:               {{"key": "b"}},
 			},
 		},
 		{
@@ -259,9 +255,9 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 			name:      "simple key, duplicated key name, unique paramSets",
 			mergeKeys: []string{"key", "key"},
 			paramSets: []map[string]any{{"key": "a"}, {"key": "b"}},
-			expected: map[string]map[string]any{
-				`{"key":"a"}`: {"key": "a"},
-				`{"key":"b"}`: {"key": "b"},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a"}},
+				`{"key":"b"}`: {{"key": "b"}},
 			},
 		},
 		{
@@ -278,10 +274,10 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 				{"key1": "a", "key2": "b"},
 				{"key1": "b", "key2": "a"},
 			},
-			expected: map[string]map[string]any{
-				`{"key1":"a","key2":"a"}`: {"key1": "a", "key2": "a"},
-				`{"key1":"a","key2":"b"}`: {"key1": "a", "key2": "b"},
-				`{"key1":"b","key2":"a"}`: {"key1": "b", "key2": "a"},
+			expected: map[string][]map[string]any{
+				`{"key1":"a","key2":"a"}`: {{"key1": "a", "key2": "a"}},
+				`{"key1":"a","key2":"b"}`: {{"key1": "a", "key2": "b"}},
+				`{"key1":"b","key2":"a"}`: {{"key1": "b", "key2": "a"}},
 			},
 		},
 		{
@@ -292,10 +288,10 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 				{"key1": "a", "key2": "b"},
 				{"key1": "b", "key2": "a"},
 			},
-			expected: map[string]map[string]any{
-				`{"key1":"a","key2":{"hello":"world"}}`: {"key1": "a", "key2": map[string]any{"hello": "world"}},
-				`{"key1":"a","key2":"b"}`:               {"key1": "a", "key2": "b"},
-				`{"key1":"b","key2":"a"}`:               {"key1": "b", "key2": "a"},
+			expected: map[string][]map[string]any{
+				`{"key1":"a","key2":{"hello":"world"}}`: {{"key1": "a", "key2": map[string]any{"hello": "world"}}},
+				`{"key1":"a","key2":"b"}`:               {{"key1": "a", "key2": "b"}},
+				`{"key1":"b","key2":"a"}`:               {{"key1": "b", "key2": "a"}},
 			},
 		},
 		{
@@ -306,10 +302,10 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 				{"key1": "a", "key2": "b"},
 				{"key1": "b", "key2": "a"},
 			},
-			expected: map[string]map[string]any{
-				`{"key1":"a","key2":"a"}`: {"key1": "a", "key2": "a"},
-				`{"key1":"a","key2":"b"}`: {"key1": "a", "key2": "b"},
-				`{"key1":"b","key2":"a"}`: {"key1": "b", "key2": "a"},
+			expected: map[string][]map[string]any{
+				`{"key1":"a","key2":"a"}`: {{"key1": "a", "key2": "a"}},
+				`{"key1":"a","key2":"b"}`: {{"key1": "a", "key2": "b"}},
+				`{"key1":"b","key2":"a"}`: {{"key1": "b", "key2": "a"}},
 			},
 		},
 		{
@@ -340,7 +336,7 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 		t.Run(testCaseCopy.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := getParamSetsByMergeKey(testCaseCopy.mergeKeys, testCaseCopy.paramSets)
+			got, err := getParamSetsByMergeKey(testCaseCopy.mergeKeys, testCaseCopy.paramSets, false)
 
 			if testCaseCopy.expectedErr != nil {
 				require.EqualError(t, err, testCaseCopy.expectedErr.Error())
@@ -350,4 +346,330 @@ func TestParamSetsAreUniqueByMergeKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParamSetsAreNonUniqueByMergeKeys(t *testing.T) {
+	testCases := []struct {
+		name        string
+		mergeKeys   []string
+		paramSets   []map[string]any
+		expectedErr error
+		expected    map[string][]map[string]any
+	}{
+		{
+			name:      "simple key, non-unique paramSets",
+			mergeKeys: []string{"key"},
+			paramSets: []map[string]any{{"key": "a"}, {"key": "b"}, {"key": "b"}},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a"}},
+				`{"key":"b"}`: {{"key": "b"}, {"key": "b"}},
+			},
+		},
+		{
+			name:      "simple key object, duplicated key name, non-unique paramSets",
+			mergeKeys: []string{"key"},
+			paramSets: []map[string]any{{"key": map[string]any{"hello": "world"}}, {"key": "b"}, {"key": "b"}},
+			expected: map[string][]map[string]any{
+				`{"key":{"hello":"world"}}`: {{"key": map[string]any{"hello": "world"}}},
+				`{"key":"b"}`:               {{"key": "b"}, {"key": "b"}},
+			},
+		},
+		{
+			name:      "compound key, non-unique paramSets",
+			mergeKeys: []string{"key1", "key2"},
+			paramSets: []map[string]any{
+				{"key1": "a", "key2": "a"},
+				{"key1": "a", "key2": "a"},
+				{"key1": "b", "key2": "a"},
+			},
+			expected: map[string][]map[string]any{
+				`{"key1":"a","key2":"a"}`: {{"key1": "a", "key2": "a"}, {"key1": "a", "key2": "a"}},
+				`{"key1":"b","key2":"a"}`: {{"key1": "b", "key2": "a"}},
+			},
+		},
+		{
+			name:      "compound key object, non-unique paramSets",
+			mergeKeys: []string{"key1"},
+			paramSets: []map[string]any{
+				{"key1": "a", "key2": map[string]any{"hello": "world"}},
+				{"key1": "a", "key2": "b"},
+				{"key1": "b", "key2": "a"},
+			},
+			expected: map[string][]map[string]any{
+				`{"key1":"a"}`: {{"key1": "a", "key2": map[string]any{"hello": "world"}}, {"key1": "a", "key2": "b"}},
+				`{"key1":"b"}`: {{"key1": "b", "key2": "a"}},
+			},
+		},
+		{
+			name:      "compound key, compound key object, non-unique paramSets",
+			mergeKeys: []string{"key1", "key2"},
+			paramSets: []map[string]any{
+				{"key1": "a", "key2": map[string]any{"hello": "world"}, "key3": "bye"},
+				{"key1": "a", "key2": map[string]any{"hello": "world"}, "key3": "world"},
+				{"key1": "b", "key2": "a"},
+			},
+			expected: map[string][]map[string]any{
+				`{"key1":"a","key2":{"hello":"world"}}`: {{"key1": "a", "key2": map[string]any{"hello": "world"}, "key3": "bye"}, {"key1": "a", "key2": map[string]any{"hello": "world"}, "key3": "world"}},
+				`{"key1":"b","key2":"a"}`:               {{"key1": "b", "key2": "a"}},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCaseCopy := testCase // since tests may run in parallel
+
+		t.Run(testCaseCopy.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := getParamSetsByMergeKey(testCaseCopy.mergeKeys, testCaseCopy.paramSets, true)
+
+			if testCaseCopy.expectedErr != nil {
+				assert.EqualError(t, err, testCaseCopy.expectedErr.Error())
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, testCaseCopy.expected, got)
+			}
+		})
+	}
+}
+
+func TestMergeModes(t *testing.T) {
+	testCases := []struct {
+		name            string
+		mode            argoprojiov1alpha1.MergeMode
+		firstParamSets  map[string][]map[string]any
+		secondParamSets map[string][]map[string]any
+		expectedErr     error
+		expected        map[string][]map[string]any
+	}{
+		{
+			name: "left-join-uniq",
+			mode: LeftJoinUniq,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "firstVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "firstVal", "secondSet": "secondVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+		},
+		{
+			name: "left-join with multiple param sets for same merge key",
+			mode: LeftJoin,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello"}, {"key": "a", "firstSet": "bye"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello", "secondSet": "secondVal"}, {"key": "a", "firstSet": "bye", "secondSet": "secondVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+		},
+		{
+			name: "inner-join-uniq",
+			mode: InnerJoinUniq,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "firstVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "firstVal", "secondSet": "secondVal"}},
+			},
+		},
+		{
+			name: "inner-join with multiple param sets for same merge key",
+			mode: InnerJoin,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello"}, {"key": "a", "firstSet": "bye"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello", "secondSet": "secondVal"}, {"key": "a", "firstSet": "bye", "secondSet": "secondVal"}},
+			},
+		},
+		{
+			name: "inner-join with no common keys among param sets",
+			mode: InnerJoin,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello"}, {"key": "a", "firstSet": "bye"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"d"}`: {{"key": "d", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expectedErr: ErrNoCommonMergeKeys,
+		},
+		{
+			name: "full-join-uniq",
+			mode: FullJoinUniq,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "firstVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "firstVal", "secondSet": "secondVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+		},
+		{
+			name: "full-join with multiple param sets for same merge key",
+			mode: FullJoin,
+			firstParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello"}, {"key": "a", "firstSet": "bye"}},
+				`{"key":"b"}`: {{"key": "b"}},
+			},
+			secondParamSets: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "secondSet": "secondVal"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+			expected: map[string][]map[string]any{
+				`{"key":"a"}`: {{"key": "a", "firstSet": "hello", "secondSet": "secondVal"}, {"key": "a", "firstSet": "bye", "secondSet": "secondVal"}},
+				`{"key":"b"}`: {{"key": "b"}},
+				`{"key":"c"}`: {{"key": "c", "secondSet": "secondVal2"}},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCaseCopy := testCase // since tests may run in parallel
+
+		t.Run(testCaseCopy.name, func(t *testing.T) {
+			t.Parallel()
+
+			appSet := &argoprojiov1alpha1.ApplicationSet{}
+
+			got, err := combineParamSetsByJoinType(
+				testCaseCopy.mode,
+				testCaseCopy.firstParamSets,
+				testCaseCopy.secondParamSets,
+				appSet)
+
+			if testCaseCopy.expectedErr != nil {
+				assert.EqualError(t, err, testCaseCopy.expectedErr.Error())
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, testCaseCopy.expected, got)
+			}
+		})
+	}
+}
+
+func TestMergeModeDetection(t *testing.T) {
+	testCases := []struct {
+		name        string
+		joinType    string
+		expectedErr error
+		expected    argoprojiov1alpha1.MergeMode
+	}{
+		{
+			name:     "left-join-uniq",
+			joinType: "left-join-uniq",
+			expected: LeftJoinUniq,
+		},
+		{
+			name:     "left-join",
+			joinType: "left-join",
+			expected: LeftJoin,
+		},
+		{
+			name:     "inner-join-uniq",
+			joinType: "inner-join-uniq",
+			expected: InnerJoinUniq,
+		},
+		{
+			name:     "inner-join",
+			joinType: "inner-join",
+			expected: InnerJoin,
+		},
+		{
+			name:     "full-join-uniq",
+			joinType: "full-join-uniq",
+			expected: FullJoinUniq,
+		},
+		{
+			name:     "full-join",
+			joinType: "full-join",
+			expected: FullJoin,
+		},
+		{
+			name:        "non existing join",
+			joinType:    "my-own-join",
+			expectedErr: fmt.Errorf("incorrect merge mode passed. %s merge mode is not supported", "my-own-join"),
+		},
+		{
+			name:     "no mode passed, should take default join type",
+			joinType: "",
+			expected: LeftJoinUniq,
+		},
+	}
+
+	for _, testCase := range testCases {
+		testCaseCopy := testCase // since tests may run in parallel
+
+		t.Run(testCaseCopy.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := getJoinType(testCaseCopy.joinType)
+
+			if testCaseCopy.expectedErr != nil {
+				assert.EqualError(t, err, testCaseCopy.expectedErr.Error())
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, testCaseCopy.expected, got)
+			}
+		})
+	}
+}
+
+// TestMergeDefaultModeKeepsBaseSets: with no mode, a base parameter set without an override is kept, as the merge
+// did before modes existed.
+func TestMergeDefaultModeKeepsBaseSets(t *testing.T) {
+	t.Parallel()
+
+	mergeGenerator := NewMergeGenerator(map[string]Generator{"List": &ListGenerator{}})
+	got, err := mergeGenerator.GenerateParams(&argoprojiov1alpha1.ApplicationSetGenerator{
+		Merge: &argoprojiov1alpha1.MergeGenerator{
+			Generators: []argoprojiov1alpha1.ApplicationSetNestedGenerator{
+				{List: &argoprojiov1alpha1.ListGenerator{Elements: []apiextensionsv1.JSON{
+					{Raw: []byte(`{"repository":"a"}`)},
+					{Raw: []byte(`{"repository":"b"}`)},
+				}}},
+				*getNestedListGenerator(`{"repository":"a","branch":"feat/x"}`),
+			},
+			MergeKeys: []string{"repository"},
+		},
+	}, &argoprojiov1alpha1.ApplicationSet{}, nil)
+	require.NoError(t, err)
+
+	expectedSet, err := listOfMapsToSet([]map[string]any{
+		{"repository": "a", "branch": "feat/x"},
+		{"repository": "b"},
+	})
+	require.NoError(t, err)
+	actualSet, err := listOfMapsToSet(got)
+	require.NoError(t, err)
+	assert.Equal(t, expectedSet, actualSet)
 }

@@ -345,7 +345,10 @@ type MergeGenerator struct {
 	Generators []ApplicationSetNestedGenerator `json:"generators" protobuf:"bytes,1,name=generators"`
 	MergeKeys  []string                        `json:"mergeKeys" protobuf:"bytes,2,name=mergeKeys"`
 	Template   ApplicationSetTemplate          `json:"template,omitempty" protobuf:"bytes,3,name=template"`
+	Mode       string                          `json:"mode,omitempty" protobuf:"bytes,4,opt,name=mode"`
 }
+
+type MergeMode string
 
 // NestedMergeGenerator is a MergeGenerator nested under another combination-type generator (MatrixGenerator or
 // MergeGenerator). NestedMergeGenerator does not have an override template, because template overriding has no meaning
@@ -357,6 +360,7 @@ type MergeGenerator struct {
 type NestedMergeGenerator struct {
 	Generators ApplicationSetTerminalGenerators `json:"generators" protobuf:"bytes,1,name=generators"`
 	MergeKeys  []string                         `json:"mergeKeys" protobuf:"bytes,2,name=mergeKeys"`
+	Mode       string                           `json:"mode,omitempty" protobuf:"bytes,3,opt,name=mode"`
 }
 
 // ToNestedMergeGenerator converts a JSON struct (from the K8s resource) to corresponding
@@ -382,6 +386,7 @@ func (g NestedMergeGenerator) ToMergeGenerator() *MergeGenerator {
 	return &MergeGenerator{
 		Generators: g.Generators.toApplicationSetNestedGenerators(),
 		MergeKeys:  g.MergeKeys,
+		Mode:       g.Mode,
 	}
 }
 
