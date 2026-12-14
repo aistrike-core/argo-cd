@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 
 	argoprojiov1alpha1 "github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
 )
@@ -672,4 +674,59 @@ func TestMergeDefaultModeKeepsBaseSets(t *testing.T) {
 	actualSet, err := listOfMapsToSet(got)
 	require.NoError(t, err)
 	assert.Equal(t, expectedSet, actualSet)
+}
+
+// TestMergeSkipsDuplicateOverrideKeys: two override parameter sets for one merge key (two labelled pull requests in
+// one repository) skip that key's override and raise a Warning event naming both, instead of failing the merge. Not
+// parallel: it sets the package's recorder.
+func TestMergeSkipsDuplicateOverrideKeys(t *testing.T) {
+	recorder := record.NewFakeRecorder(10)
+	SetDuplicateMergeKeyRecorder(recorder)
+	t.Cleanup(func() { SetDuplicateMergeKeyRecorder(nil) })
+
+	for _, mode := range []string{"", string(LeftJoin), string(InnerJoinUniq), string(FullJoin)} {
+		mergeGenerator := NewMergeGenerator(map[string]Generator{"List": &ListGenerator{}})
+		got, err := mergeGenerator.GenerateParams(&argoprojiov1alpha1.ApplicationSetGenerator{
+			Merge: &argoprojiov1alpha1.MergeGenerator{
+				Mode: mode,
+				Generators: []argoprojiov1alpha1.ApplicationSetNestedGenerator{
+					{List: &argoprojiov1alpha1.ListGenerator{Elements: []apiextensionsv1.JSON{
+						{Raw: []byte(`{"repository":"a"}`)},
+						{Raw: []byte(`{"repository":"b"}`)},
+					}}},
+					{List: &argoprojiov1alpha1.ListGenerator{Elements: []apiextensionsv1.JSON{
+						{Raw: []byte(`{"repository":"a","number":"1"}`)},
+						{Raw: []byte(`{"repository":"a","number":"2"}`)},
+						{Raw: []byte(`{"repository":"b","number":"3"}`)},
+					}}},
+				},
+				MergeKeys: []string{"repository"},
+			},
+		}, &argoprojiov1alpha1.ApplicationSet{ObjectMeta: metav1.ObjectMeta{Name: "applications"}}, nil)
+		require.NoError(t, err, mode)
+
+		expectedSet, err := listOfMapsToSet([]map[string]any{
+			{"repository": "a"},
+			{"repository": "b", "number": "3"},
+		})
+		require.NoError(t, err)
+		if mode == string(InnerJoinUniq) {
+			// An inner join keeps only keys with an override, and a skipped override is none.
+			expectedSet, err = listOfMapsToSet([]map[string]any{{"repository": "b", "number": "3"}})
+			require.NoError(t, err)
+		}
+		actualSet, err := listOfMapsToSet(got)
+		require.NoError(t, err)
+		assert.Equal(t, expectedSet, actualSet, mode)
+
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, "Warning DuplicateMergeKey", mode)
+			assert.Contains(t, event, `{"repository":"a"}`, mode)
+			assert.Contains(t, event, `"number":"1"`, mode)
+			assert.Contains(t, event, `"number":"2"`, mode)
+		default:
+			t.Fatalf("mode %q: no DuplicateMergeKey event", mode)
+		}
+	}
 }

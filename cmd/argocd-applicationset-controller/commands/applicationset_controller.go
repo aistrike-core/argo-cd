@@ -260,13 +260,16 @@ func NewCommand() *cobra.Command {
 					return utils.IsNamespaceAllowed(applicationSetNamespaces, appset.Namespace)
 				},
 			)
+			// FIXME: record.EventRecorder -> events.EventRecorder
+			// nolint:staticcheck
+			recorder := mgr.GetEventRecorderFor("applicationset-controller")
+			// A merge whose override generator returns duplicate merge keys skips them and says so on the ApplicationSet.
+			generators.SetDuplicateMergeKeyRecorder(recorder)
 			appsetReconciler := &controllers.ApplicationSetReconciler{
-				Generators: topLevelGenerators,
-				Client:     cacheSyncClient,
-				Scheme:     mgr.GetScheme(),
-				// FIXME: record.EventRecorder -> events.EventRecorder
-				// nolint:staticcheck
-				Recorder:                     mgr.GetEventRecorderFor("applicationset-controller"),
+				Generators:                   topLevelGenerators,
+				Client:                       cacheSyncClient,
+				Scheme:                       mgr.GetScheme(),
+				Recorder:                     recorder,
 				Renderer:                     &utils.Render{},
 				Policy:                       policyObj,
 				EnablePolicyOverride:         enablePolicyOverride,
