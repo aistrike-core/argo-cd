@@ -49,6 +49,8 @@ type gitGeneratorInfo struct {
 	Revision    string
 	TouchedHead bool
 	RepoRegexp  *regexp.Regexp
+	// WebURL is the repository's web URL from the event. A templated repoURL is matched against it.
+	WebURL string
 }
 
 type prGeneratorInfo struct {
@@ -66,6 +68,12 @@ type prGeneratorGithubInfo struct {
 	Repo      string
 	Owner     string
 	APIRegexp *regexp.Regexp
+	// Action is the event's action, such as opened or unlabeled.
+	Action string
+	// Labels are the pull request's labels after the event.
+	Labels []string
+	// ChangedLabel is the label a labeled or unlabeled event added or removed.
+	ChangedLabel string
 }
 
 type prGeneratorGitlabInfo struct {
@@ -248,6 +256,7 @@ func getGitGeneratorInfo(payload any) *gitGeneratorInfo {
 		RepoRegexp:  repoRegexp,
 		TouchedHead: touchedHead,
 		Revision:    revision,
+		WebURL:      webURL,
 	}
 }
 
@@ -265,10 +274,17 @@ func getPRGeneratorInfo(payload any) *prGeneratorInfo {
 			log.Errorf("Failed to compile regexp for repoURL '%s'", apiURL)
 			return nil
 		}
+		labels := make([]string, 0, len(payload.PullRequest.Labels))
+		for _, label := range payload.PullRequest.Labels {
+			labels = append(labels, label.Name)
+		}
 		info.Github = &prGeneratorGithubInfo{
-			Repo:      payload.Repository.Name,
-			Owner:     payload.Repository.Owner.Login,
-			APIRegexp: apiRegexp,
+			Repo:         payload.Repository.Name,
+			Owner:        payload.Repository.Owner.Login,
+			APIRegexp:    apiRegexp,
+			Action:       payload.Action,
+			Labels:       labels,
+			ChangedLabel: payload.Label.Name,
 		}
 	case gitlab.MergeRequestEventPayload:
 		if !slices.Contains(gitlabAllowedPullRequestActions, payload.ObjectAttributes.Action) {
@@ -449,7 +465,7 @@ func shouldRefreshPRGenerator(gen *v1alpha1.PullRequestGenerator, info *prGenera
 			return false
 		}
 
-		return true
+		return githubLabelsMayMatch(gen.Github.Labels, info.Github)
 	}
 
 	if gen.AzureDevOps != nil && info.Azuredevops != nil {
@@ -516,6 +532,19 @@ func (h *WebhookHandler) shouldRefreshMatrixGenerator(gen *v1alpha1.MatrixGenera
 				return true
 			}
 		}
+	}
+
+	// A first child that reads a network service (an SCM provider, pull requests, a Git repository, an OCI
+	// registry or a plugin) is not generated here: running it for every event costs API calls on every
+	// event, even ones that can never match (argoproj/argo-cd#30158). Its parameters are unknown, so the
+	// second child's templated fields match any value their literal parts allow.
+	if !isLocalNestedGenerator(g0) {
+		requestedGenerator1, err := nestedGeneratorToGenerator(gen.Generators[1])
+		if err != nil {
+			log.Errorf("Failed to unmarshall nested generator: %v", err)
+			return false
+		}
+		return shouldRefreshTemplatedGenerator(requestedGenerator1, g0.SCMProvider, gitGenInfo, prGenInfo, ociGenInfo)
 	}
 
 	// Create ApplicationSetGenerator for first child generator from its ApplicationSetNestedGenerator
@@ -669,6 +698,292 @@ func (h *WebhookHandler) shouldRefreshMergeGenerator(gen *v1alpha1.MergeGenerato
 	}
 
 	return false
+}
+
+// githubLabelsMayMatch reports whether a GitHub pull request generator with these labels can list the
+// event's pull request now, or could before the event. The generator lists only pull requests that carry
+// every one of its labels, so an event on any other pull request leaves its parameters unchanged.
+func githubLabelsMayMatch(labels []string, info *prGeneratorGithubInfo) bool {
+	for _, label := range labels {
+		// An unlabeled event removed this label: the pull request carried it before the event.
+		removed := info.Action == "unlabeled" && label == info.ChangedLabel
+		if !removed && !slices.Contains(info.Labels, label) {
+			return false
+		}
+	}
+	return true
+}
+
+// templateActionRegexp matches one template action, in either fasttemplate's or Go's syntax.
+var templateActionRegexp = regexp.MustCompile(`(?s)\{\{.*?\}\}`)
+
+func isTemplated(field string) bool {
+	return templateActionRegexp.MatchString(field)
+}
+
+// fieldMayMatch reports whether a generator field, which may still hold template actions, can evaluate
+// to value. A field without actions must equal it, ignoring case. In a templated field, each action can
+// stand for any text, and the literal text around the actions must match.
+func fieldMayMatch(field, value string) bool {
+	if !isTemplated(field) {
+		return strings.EqualFold(field, value)
+	}
+	literals := templateActionRegexp.Split(field, -1)
+	for i, literal := range literals {
+		literals[i] = regexp.QuoteMeta(literal)
+	}
+	pattern, err := regexp.Compile("(?i)^" + strings.Join(literals, ".*") + "$")
+	if err != nil {
+		return true
+	}
+	return pattern.MatchString(value)
+}
+
+// normalizeRepoURL reduces a repository URL, or a template of one, to host and path, so that the HTTPS,
+// SSH and scp-like forms of one repository compare equal.
+func normalizeRepoURL(repoURL string) string {
+	u := strings.ToLower(repoURL)
+	if i := strings.Index(u, "://"); i >= 0 {
+		u = u[i+3:]
+	} else if colon, slash := strings.Index(u, ":"), strings.Index(u, "/"); colon >= 0 && (slash < 0 || colon < slash) {
+		// scp-like: git@github.com:org/repo
+		u = u[:colon] + "/" + u[colon+1:]
+	}
+	if at, slash := strings.Index(u, "@"), strings.Index(u, "/"); at >= 0 && (slash < 0 || at < slash) {
+		u = u[at+1:]
+	}
+	u = strings.TrimSuffix(strings.TrimSuffix(u, "/"), ".git")
+	return u
+}
+
+// isLocalNestedGenerator reports whether a generator's parameters come from the ApplicationSet or the
+// cluster alone (list, clusters, clusterDecisionResource), so that generating them costs no call to an
+// SCM provider, a repository, a registry or a plugin.
+func isLocalNestedGenerator(g v1alpha1.ApplicationSetNestedGenerator) bool {
+	if g.Git != nil || g.SCMProvider != nil || g.PullRequest != nil || g.Plugin != nil || g.Oci != nil {
+		return false
+	}
+	generator, err := nestedGeneratorToGenerator(g)
+	if err != nil {
+		return false
+	}
+	for _, child := range childGenerators(generator) {
+		if !isLocalNestedGenerator(child) {
+			return false
+		}
+	}
+	return true
+}
+
+// childGenerators returns the generators of a matrix or merge generator.
+func childGenerators(g *v1alpha1.ApplicationSetGenerator) []v1alpha1.ApplicationSetNestedGenerator {
+	var children []v1alpha1.ApplicationSetNestedGenerator
+	if g.Matrix != nil {
+		children = append(children, g.Matrix.Generators...)
+	}
+	if g.Merge != nil {
+		children = append(children, g.Merge.Generators...)
+	}
+	return children
+}
+
+// nestedGeneratorToGenerator converts a matrix's or merge's child to an ApplicationSetGenerator,
+// unmarshalling a nested matrix or merge.
+func nestedGeneratorToGenerator(g v1alpha1.ApplicationSetNestedGenerator) (*v1alpha1.ApplicationSetGenerator, error) {
+	generator := &v1alpha1.ApplicationSetGenerator{
+		List:                    g.List,
+		Clusters:                g.Clusters,
+		Git:                     g.Git,
+		SCMProvider:             g.SCMProvider,
+		ClusterDecisionResource: g.ClusterDecisionResource,
+		PullRequest:             g.PullRequest,
+		Plugin:                  g.Plugin,
+		Oci:                     g.Oci,
+	}
+	if g.Matrix != nil {
+		nestedMatrix, err := v1alpha1.ToNestedMatrixGenerator(g.Matrix)
+		if err != nil {
+			return nil, err
+		}
+		if nestedMatrix != nil {
+			generator.Matrix = nestedMatrix.ToMatrixGenerator()
+		}
+	}
+	if g.Merge != nil {
+		nestedMerge, err := v1alpha1.ToNestedMergeGenerator(g.Merge)
+		if err != nil {
+			return nil, err
+		}
+		if nestedMerge != nil {
+			generator.Merge = nestedMerge.ToMergeGenerator()
+		}
+	}
+	return generator, nil
+}
+
+// shouldRefreshTemplatedGenerator decides, without generating anything, whether a generator whose fields
+// may hold templates of unknown parameters could use the event's repository. Each templated field takes the
+// event's value when its literal parts allow it, and the generator is then matched as usual. The children
+// of a matrix or merge are all checked the same way. scm is the SCM provider the unknown parameters come
+// from, if any: an event from outside its organization can't match a pull request generator whose owner
+// is templated.
+func shouldRefreshTemplatedGenerator(g *v1alpha1.ApplicationSetGenerator, scm *v1alpha1.SCMProviderGenerator, gitGenInfo *gitGeneratorInfo, prGenInfo *prGeneratorInfo, ociGenInfo *ociGeneratorInfo) bool {
+	if g == nil {
+		return false
+	}
+	if shouldRefreshTemplatedGitGenerator(g.Git, scm, gitGenInfo) ||
+		shouldRefreshTemplatedPRGenerator(g.PullRequest, scm, prGenInfo) ||
+		shouldRefreshPluginGenerator(g.Plugin) ||
+		shouldRefreshTemplatedOciGenerator(g.Oci, ociGenInfo) {
+		return true
+	}
+	for _, child := range childGenerators(g) {
+		generator, err := nestedGeneratorToGenerator(child)
+		if err != nil {
+			log.Errorf("Failed to unmarshall nested generator: %v", err)
+			return false
+		}
+		if shouldRefreshTemplatedGenerator(generator, scm, gitGenInfo, prGenInfo, ociGenInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldRefreshTemplatedGitGenerator(gen *v1alpha1.GitGenerator, scm *v1alpha1.SCMProviderGenerator, info *gitGeneratorInfo) bool {
+	if gen == nil || info == nil {
+		return false
+	}
+	resolved := *gen
+	if isTemplated(gen.RepoURL) {
+		webURL := normalizeRepoURL(info.WebURL)
+		if !fieldMayMatch(normalizeRepoURL(gen.RepoURL), webURL) {
+			return false
+		}
+		if prefix, ok := scmRepoURLPrefix(scm); ok && !strings.HasPrefix(webURL, prefix) {
+			return false
+		}
+		resolved.RepoURL = info.WebURL
+	}
+	if isTemplated(gen.Revision) {
+		resolved.Revision = info.Revision
+	}
+	return shouldRefreshGitGenerator(&resolved, info)
+}
+
+// scmRepoURLPrefix returns the normalized URL prefix (see normalizeRepoURL) every repository an SCM
+// provider generator lists starts with, when the provider's scope gives one.
+func scmRepoURLPrefix(scm *v1alpha1.SCMProviderGenerator) (string, bool) {
+	host := func(api, fallback string) string {
+		if api == "" {
+			return fallback
+		}
+		u, err := url.Parse(api)
+		if err != nil || u.Hostname() == "" {
+			return ""
+		}
+		if strings.EqualFold(u.Hostname(), "api.github.com") {
+			return "github.com"
+		}
+		return strings.ToLower(u.Hostname())
+	}
+	var h, scope string
+	switch {
+	case scm == nil:
+		return "", false
+	case scm.Github != nil:
+		h, scope = host(scm.Github.API, "github.com"), scm.Github.Organization
+	case scm.Gitlab != nil:
+		h, scope = host(scm.Gitlab.API, "gitlab.com"), scm.Gitlab.Group
+	case scm.Gitea != nil:
+		h, scope = host(scm.Gitea.API, ""), scm.Gitea.Owner
+	case scm.Bitbucket != nil:
+		h, scope = "bitbucket.org", scm.Bitbucket.Owner
+	case scm.AzureDevOps != nil:
+		h, scope = host(scm.AzureDevOps.API, "dev.azure.com"), scm.AzureDevOps.Organization
+	}
+	if h == "" || scope == "" || isTemplated(scope) {
+		return "", false
+	}
+	return h + "/" + strings.ToLower(scope) + "/", true
+}
+
+func shouldRefreshTemplatedPRGenerator(gen *v1alpha1.PullRequestGenerator, scm *v1alpha1.SCMProviderGenerator, info *prGeneratorInfo) bool {
+	if gen == nil || info == nil {
+		return false
+	}
+	resolved := *gen
+	switch {
+	case gen.Github != nil && info.Github != nil:
+		github := *gen.Github
+		if isTemplated(github.Owner) {
+			if !fieldMayMatch(github.Owner, info.Github.Owner) {
+				return false
+			}
+			if scm != nil && scm.Github != nil && !strings.EqualFold(scm.Github.Organization, info.Github.Owner) {
+				return false
+			}
+			github.Owner = info.Github.Owner
+		}
+		if isTemplated(github.Repo) {
+			if !fieldMayMatch(github.Repo, info.Github.Repo) {
+				return false
+			}
+			github.Repo = info.Github.Repo
+		}
+		if isTemplated(github.API) {
+			github.API = ""
+		}
+		if slices.ContainsFunc(github.Labels, isTemplated) {
+			github.Labels = nil
+		}
+		resolved.Github = &github
+	case gen.GitLab != nil && info.Gitlab != nil:
+		gitlab := *gen.GitLab
+		if isTemplated(gitlab.Project) {
+			if !fieldMayMatch(gitlab.Project, info.Gitlab.Project) && !fieldMayMatch(gitlab.Project, info.Gitlab.ProjectPath) {
+				return false
+			}
+			gitlab.Project = info.Gitlab.Project
+		}
+		if isTemplated(gitlab.API) {
+			gitlab.API = "https://" + info.Gitlab.APIHostname + "/"
+		}
+		resolved.GitLab = &gitlab
+	case gen.AzureDevOps != nil && info.Azuredevops != nil:
+		azure := *gen.AzureDevOps
+		if isTemplated(azure.Project) {
+			if !fieldMayMatch(azure.Project, info.Azuredevops.Project) {
+				return false
+			}
+			azure.Project = info.Azuredevops.Project
+		}
+		if isTemplated(azure.Repo) {
+			if !fieldMayMatch(azure.Repo, info.Azuredevops.Repo) {
+				return false
+			}
+			azure.Repo = info.Azuredevops.Repo
+		}
+		resolved.AzureDevOps = &azure
+	}
+	return shouldRefreshPRGenerator(&resolved, info)
+}
+
+func shouldRefreshTemplatedOciGenerator(gen *v1alpha1.OciGenerator, info *ociGeneratorInfo) bool {
+	if gen == nil || info == nil {
+		return false
+	}
+	resolved := *gen
+	if isTemplated(gen.RepoURL) {
+		if !fieldMayMatch(webhook.NormalizeOCI(gen.RepoURL), info.RegistryURL) {
+			return false
+		}
+		resolved.RepoURL = info.RegistryURL
+	}
+	if isTemplated(gen.Revision) {
+		resolved.Revision = info.Tag
+	}
+	return shouldRefreshOciGenerator(&resolved, info)
 }
 
 func refreshApplicationSet(c client.Client, appSet *v1alpha1.ApplicationSet) error {
