@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"strconv"
+	"strings"
+	"sync"
 
 	log "github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -49,16 +52,83 @@ var appEquality = conversion.EqualitiesOrDie(
 	},
 )
 
-// BuildIgnoreDiffConfig constructs a DiffConfig from the ApplicationSet's ignoreDifferences rules.
+// IgnoreDiffConfig holds an ApplicationSet's ignoreApplicationDifferences rules, built once per reconcile. A rule with
+// a labelSelector applies only to an Application whose desired labels, the ones the ApplicationSet generates now, match
+// it: when a generated label goes away, so does the rule, in the same reconcile.
+type IgnoreDiffConfig struct {
+	rules   argov1alpha1.ApplicationSetIgnoreDifferences
+	opts    normalizers.IgnoreNormalizerOpts
+	all     argodiff.DiffConfig
+	mu      sync.Mutex
+	byRules map[string]argodiff.DiffConfig
+}
+
+// BuildIgnoreDiffConfig constructs an IgnoreDiffConfig from the ApplicationSet's ignoreDifferences rules.
 // Returns nil when ignoreDifferences is empty.
-func BuildIgnoreDiffConfig(ignoreDifferences argov1alpha1.ApplicationSetIgnoreDifferences, ignoreNormalizerOpts normalizers.IgnoreNormalizerOpts) (argodiff.DiffConfig, error) {
+func BuildIgnoreDiffConfig(ignoreDifferences argov1alpha1.ApplicationSetIgnoreDifferences, ignoreNormalizerOpts normalizers.IgnoreNormalizerOpts) (*IgnoreDiffConfig, error) {
 	if len(ignoreDifferences) == 0 {
 		return nil, nil
 	}
+	for i, rule := range ignoreDifferences {
+		if rule.LabelSelector == nil {
+			continue
+		}
+		if _, err := LabelSelectorAsSelector(rule.LabelSelector); err != nil {
+			return nil, fmt.Errorf("invalid labelSelector in ignoreApplicationDifferences[%d]: %w", i, err)
+		}
+	}
+	// Built with every rule, so that an invalid rule fails here, and used as is when no rule has a selector.
+	all, err := buildDiffConfig(ignoreDifferences, ignoreNormalizerOpts)
+	if err != nil {
+		return nil, err
+	}
+	return &IgnoreDiffConfig{rules: ignoreDifferences, opts: ignoreNormalizerOpts, all: all, byRules: map[string]argodiff.DiffConfig{}}, nil
+}
+
+func buildDiffConfig(rules argov1alpha1.ApplicationSetIgnoreDifferences, opts normalizers.IgnoreNormalizerOpts) (argodiff.DiffConfig, error) {
 	return argodiff.NewDiffConfigBuilder().
-		WithDiffSettings(ignoreDifferences.ToApplicationIgnoreDifferences(), nil, false, ignoreNormalizerOpts).
+		WithDiffSettings(rules.ToApplicationIgnoreDifferences(), nil, false, opts).
 		WithNoCache().
 		Build()
+}
+
+// forApplication returns the DiffConfig of the rules that apply to an Application with the given desired labels, or
+// nil when none does. Rules without a labelSelector always apply; name filtering is left to the normalizer.
+func (c *IgnoreDiffConfig) forApplication(desired *argov1alpha1.Application) (argodiff.DiffConfig, error) {
+	if c == nil {
+		return nil, nil
+	}
+	appLabels := labels.Set(desired.Labels)
+	matching := make(argov1alpha1.ApplicationSetIgnoreDifferences, 0, len(c.rules))
+	key := make([]string, 0, len(c.rules))
+	for i, rule := range c.rules {
+		if rule.LabelSelector != nil {
+			selector, err := LabelSelectorAsSelector(rule.LabelSelector)
+			if err != nil || !selector.Matches(appLabels) {
+				continue
+			}
+		}
+		matching = append(matching, rule)
+		key = append(key, strconv.Itoa(i))
+	}
+	if len(matching) == len(c.rules) {
+		return c.all, nil
+	}
+	if len(matching) == 0 {
+		return nil, nil
+	}
+	k := strings.Join(key, ",")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if dc, ok := c.byRules[k]; ok {
+		return dc, nil
+	}
+	dc, err := buildDiffConfig(matching, c.opts)
+	if err != nil {
+		return nil, err
+	}
+	c.byRules[k] = dc
+	return dc, nil
 }
 
 // SpecsEquivalent reports whether the desired Application spec matches the live one, applying the
@@ -73,7 +143,7 @@ func BuildIgnoreDiffConfig(ignoreDifferences argov1alpha1.ApplicationSetIgnoreDi
 // Both specs are normalized here, unlike in CreateOrUpdate whose caller normalizes the generated spec
 // first. Order matters: an ignore rule selecting on a normalized value only matches once the defaults
 // are in place.
-func SpecsEquivalent(diffConfig argodiff.DiffConfig, live, desired *argov1alpha1.Application) (bool, error) {
+func SpecsEquivalent(diffConfig *IgnoreDiffConfig, live, desired *argov1alpha1.Application) (bool, error) {
 	normalizedLive := live.DeepCopy()
 	normalizedDesired := desired.DeepCopy()
 
@@ -105,7 +175,7 @@ func SpecsEquivalent(diffConfig argodiff.DiffConfig, live, desired *argov1alpha1
 // The MutateFn is called regardless of creating or updating an object.
 //
 // It returns the executed operation and an error.
-func CreateOrUpdate(ctx context.Context, logCtx *log.Entry, c client.Client, diffConfig argodiff.DiffConfig, obj *argov1alpha1.Application, f controllerutil.MutateFn) (controllerutil.OperationResult, error) {
+func CreateOrUpdate(ctx context.Context, logCtx *log.Entry, c client.Client, diffConfig *IgnoreDiffConfig, obj *argov1alpha1.Application, f controllerutil.MutateFn) (controllerutil.OperationResult, error) {
 	key := client.ObjectKeyFromObject(obj)
 	if err := c.Get(ctx, key, obj); err != nil {
 		if !errors.IsNotFound(err) {
@@ -182,8 +252,13 @@ func mutate(f controllerutil.MutateFn, key client.ObjectKey, obj client.Object) 
 }
 
 // applyIgnoreDifferences applies the ignore differences rules to the found application. It modifies the applications in place.
-// diffConfig may be nil, in which case this is a no-op.
-func applyIgnoreDifferences(diffConfig argodiff.DiffConfig, found *argov1alpha1.Application, generatedApp *argov1alpha1.Application) error {
+// ignoreDiffConfig may be nil, in which case this is a no-op. A rule with a labelSelector applies when generatedApp's labels
+// match it: those are the desired labels (in CreateOrUpdate, the mutated object), not the live Application's.
+func applyIgnoreDifferences(ignoreDiffConfig *IgnoreDiffConfig, found *argov1alpha1.Application, generatedApp *argov1alpha1.Application) error {
+	diffConfig, err := ignoreDiffConfig.forApplication(generatedApp)
+	if err != nil {
+		return fmt.Errorf("failed to build ignore differences for application: %w", err)
+	}
 	if diffConfig == nil {
 		return nil
 	}
