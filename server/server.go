@@ -1234,7 +1234,10 @@ func (server *ArgoCDServer) newHTTPServer(ctx context.Context, port int, grpcWeb
 	// we use our own Marshaler
 	gwMuxOpts := runtime.WithMarshalerOption(runtime.MIMEWildcard, new(grpc_util.JSONMarshaler))
 	gwCookieOpts := runtime.WithForwardResponseOption(server.translateGrpcCookieHeader)
-	gwmux := runtime.NewServeMux(gwMuxOpts, gwCookieOpts)
+	// Without the path length fallback, grpc-gateway v1 never takes a POST form's X-HTTP-Method-Override as the
+	// request's method (CVE-2026-37236, which no v1 release fixes). Neither the UI nor the CLI sends it.
+	gwFallbackOpts := runtime.WithDisablePathLengthFallback()
+	gwmux := runtime.NewServeMux(gwMuxOpts, gwCookieOpts, gwFallbackOpts)
 
 	var handler http.Handler = gwmux
 	if server.EnableGZip {
